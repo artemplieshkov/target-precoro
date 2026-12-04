@@ -386,13 +386,16 @@ class PrecoroSink(HotglueSink):
         into the update payload, instead of one GET per merged list. replace_legal_entities:
         the source's list is complete, so Precoro's PUT replaces the current one."""
         merge_legal_entities = record.get("supplierLegalEntityIds[]") is not None and not replace_legal_entities
-        if record.get("currencies[]") is None and not merge_legal_entities:
+        merge_custom_fields = record.get(self.SUPPLIER_CUSTOM_FIELDS_KEY) is not None
+        if record.get("currencies[]") is None and not merge_legal_entities and not merge_custom_fields:
             return
 
         existing = self._get_existing_supplier(supplier_id)
         self.merge_supplier_currencies(record, existing)
         if merge_legal_entities:
             self.merge_supplier_legal_entities(record, existing)
+        if merge_custom_fields:
+            self.merge_supplier_custom_fields(record, existing, supplier_id)
 
     def _get_existing_supplier(self, supplier_id) -> dict:
         try:
@@ -451,6 +454,70 @@ class PrecoroSink(HotglueSink):
             if legal_entity_id and legal_entity_id not in merged:
                 merged.append(legal_entity_id)
         record["supplierLegalEntityIds[]"] = merged
+
+    SUPPLIER_CUSTOM_FIELDS_KEY = "supplierCustomFieldOptionValues"
+
+    def _parse_supplier_custom_field_values(self, values):
+        """[{"id": "<SCF id>", "value": ...}] from [{"supplierCustomField": {"id": ...}, "value": ...}];
+        None when there's nothing usable. A None value = the source has no value for that SCF."""
+        if values is None:
+            return None
+        if isinstance(values, str):
+            try:
+                values = json.loads(values) if values.strip() else None
+            except ValueError:
+                self.logger.warning(f"Unparsable {self.SUPPLIER_CUSTOM_FIELDS_KEY}, skipping supplier custom fields: {values!r}")
+                return None
+        if isinstance(values, dict):
+            values = values.get("data")
+        if not isinstance(values, list):
+            return None
+
+        parsed = []
+        for value in values:
+            if not isinstance(value, dict):
+                continue
+            scf_id = (value.get("supplierCustomField") or {}).get("id")
+            if scf_id is None or scf_id == "":
+                continue
+            if isinstance(scf_id, float) and scf_id.is_integer():
+                scf_id = int(scf_id)
+            parsed.append({"id": str(scf_id), "value": value.get("value")})
+        return parsed
+
+    def merge_supplier_custom_fields(self, record: dict, existing: dict, supplier_id) -> None:
+        """Precoro's supplier PUT replaces the whole SCF list - an SCF missing from it is deleted.
+        Keep the current values of every SCF the source doesn't send; the ones it sends (a None
+        value included) replace the current ones."""
+        incoming = self._parse_supplier_custom_field_values(record.get(self.SUPPLIER_CUSTOM_FIELDS_KEY))
+        if incoming is None:
+            record.pop(self.SUPPLIER_CUSTOM_FIELDS_KEY, None)
+            return
+        if not existing.get("id"):
+            # without the current list the PUT would wipe the supplier's other SCFs
+            self.logger.warning(f"Supplier {supplier_id}: couldn't read its current custom fields, not updating them")
+            record.pop(self.SUPPLIER_CUSTOM_FIELDS_KEY, None)
+            return
+
+        sent_ids = {value["id"] for value in incoming}
+        current = self._parse_supplier_custom_field_values(existing.get(self.SUPPLIER_CUSTOM_FIELDS_KEY)) or []
+        kept = [value for value in current if value["id"] not in sent_ids and value["value"] not in (None, "")]
+        cleared = [value["id"] for value in current if value["id"] in sent_ids]
+        record[self.SUPPLIER_CUSTOM_FIELDS_KEY] = [
+            {"supplierCustomField": {"id": value["id"]}, "value": value["value"]} for value in kept + incoming
+        ]
+        if cleared and not kept and all(value["value"] in (None, "") for value in incoming):
+            # a form can't carry an empty list, and without the field Precoro keeps the current values
+            self.logger.warning(f"Supplier {supplier_id}: can't clear its custom fields {sorted(set(cleared))} - Precoro keeps them")
+
+    def flatten_supplier_custom_fields(self, record: dict) -> None:
+        """Turn the SCF list into the form keys Precoro reads:
+        supplierCustomFieldOptionValues[i][supplierCustomField][id] / [value]."""
+        values = self._parse_supplier_custom_field_values(record.pop(self.SUPPLIER_CUSTOM_FIELDS_KEY, None)) or []
+        values = [value for value in values if value["value"] not in (None, "")]
+        for i, value in enumerate(values):
+            record[f"{self.SUPPLIER_CUSTOM_FIELDS_KEY}[{i}][supplierCustomField][id]"] = value["id"]
+            record[f"{self.SUPPLIER_CUSTOM_FIELDS_KEY}[{i}][value]"] = str(value["value"])
 
     def find_custom_field_option_id(self, base_endpoint: str, external_id: str):
         if not base_endpoint or not external_id:

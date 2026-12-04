@@ -232,6 +232,8 @@ class FallbackSink(PrecoroSink):
                 # send one, so integrations that explicitly toggle enable
                 # aren't forced back to enabled.
                 record["enable"] = True
+            if self.name == "suppliers":
+                self.flatten_supplier_custom_fields(record)
             # only a non-empty one, so an update never wipes the current externalId
             if externalId and self.should_send_external_id_in_payload(account_setup_context):
                 record["externalId"] = externalId
