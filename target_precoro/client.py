@@ -394,6 +394,11 @@ class PrecoroSink(HotglueSink):
         if merge_legal_entities:
             self.merge_supplier_legal_entities(record, existing)
 
+    def restrict_new_supplier_to_legal_entities(self, record: dict) -> None:
+        if "isAllAccessLegalEntity" in record or not record.get("supplierLegalEntityIds[]"):
+            return
+        record["isAllAccessLegalEntity"] = False
+
     def _get_existing_supplier(self, supplier_id) -> dict:
         try:
             response = self.request_api("GET", endpoint=f"/suppliers/{supplier_id}")

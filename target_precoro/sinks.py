@@ -225,6 +225,8 @@ class FallbackSink(PrecoroSink):
                 endpoint = f"{base_endpoint}/{id}"
                 if self.name == "suppliers":
                     self.merge_supplier_existing_lists(record, id, replace_legal_entities)
+            elif self.name == "suppliers":
+                self.restrict_new_supplier_to_legal_entities(record)
             if self.name == "documentcustomfields" and "enable" not in record:
                 # Precoro's option PUT treats a missing "enable" as "disable" rather
                 # than "leave unchanged" (confirmed: PUT without it flips an active
