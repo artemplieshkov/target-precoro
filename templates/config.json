@@ -1,19 +1,20 @@
 {
-  "auth_token": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-  "email": "user@example.com",
-  "base_url": "https://api.precoro.com",
+  "url": "https://gateway.precoro.com/integrations",
+  "companyId": 12345,
+  "secret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "AccountSetup": {
+    "enabled": true,
+    "url": "https://gateway.precoro.com/integrations",
+    "secret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "companyId": 12345,
+    "integrationType": "dynamics-bc"
+  },
   "default_values": [
     {
-      "stream": "invoices",
-      "field": "status",
-      "value": "draft",
-      "type": "string"
-    },
-    {
-      "stream": "purchaseorders",
-      "field": "quantity",
-      "value": "1",
-      "type": "int"
+      "stream": "suppliers",
+      "field": "enable",
+      "value": "true",
+      "type": "bool"
     }
   ],
   "only_update_existing_records": [
@@ -24,6 +25,7 @@
     },
     {
       "table": "field name",
+      "custom_field_id": 17,
       "is_icf": true,
       "is_dcf": false
     }
