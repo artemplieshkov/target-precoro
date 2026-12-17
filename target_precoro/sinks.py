@@ -1,264 +1,237 @@
-"""Precoro target sink class, which handles writing streams."""
+import os
 
-import math
+from hotglue_singer_sdk.target_sdk.client import HotglueBatchSink
 
-from target_precoro.client import PrecoroSink
-
-
-class ItemCustomFieldsSink(PrecoroSink):
-    name = "itemcustomfields"
-
-    # Used to map externalId to id
-    # custom field id: {externalId : id}
-    id_mapping = {}
-
-    @property
-    def endpoint(self):
-        return f"/{self.stream_name}/custom_field_id/options"
-    
-    def preprocess_record(self, record: dict, context: dict) -> None:
-        """Process the record."""
-        record = super().preprocess_record(record, context)
-        custom_field_id = str(record.get("custom_field_id", None))
-        parentExternalId = record.get("parentExternalId", None)
-        parentId = record.get("parent[id]", None)
-        if parentExternalId and not parentId:
-            if self.is_account_setup_enabled(record.get("externalId"), record.get("legalEntityId")):
-                return record
-            parentId = self.id_mapping.get(custom_field_id, {}).get(parentExternalId, None)
-            if parentId:
-                record["parent[id]"] = parentId
-                record.pop("parentExternalId", None)
-            else:
-                return {"error": f"Parent {parentExternalId} not found"}
-        return record
-        
-    
-    def upsert_record(self, record: dict, context: dict):
-        state_updates = dict()
-        method = "POST"
-        base_endpoint = self.endpoint
-        if record.get("error"):
-            raise Exception(record.get("error"))
-
-        if record:
-            account_setup_context = self.prepare_account_setup_context(record)
-            externalId = account_setup_context.get("external_id")
-            legal_entity_ids = self.pop_option_legal_entity_ids(record)
-
-            custom_field_id = record.pop("custom_field_id", None)
-            if custom_field_id:
-                custom_field_id = str(int(custom_field_id)) if isinstance(custom_field_id, float) else str(custom_field_id)
-                base_endpoint = self.endpoint.replace(
-                    "custom_field_id", custom_field_id
-                )
-            else:
-                raise Exception("No custom field id provided for the record")
-
-            self.prepare_custom_field_account_setup_context(
-                record,
-                account_setup_context,
-                base_endpoint,
-                custom_field_id,
-            )
-            self.prepare_gl_parent_linkage(
-                record,
-                account_setup_context,
-                base_endpoint,
-                custom_field_id,
-                self.id_mapping,
-            )
-            
-            endpoint = base_endpoint
-            # Skip new records when only_update_existing_records applies
-            id = record.pop("id", None)
-            if not id and self.is_only_update_existing_records(
-                is_icf=True, is_dcf=False, custom_field_id=custom_field_id
-            ):
-                state_updates["skipped"] = True
-                return None, True, state_updates
-            if id:
-                id = int(id)
-                method = "PUT"
-                endpoint = f"{base_endpoint}/{id}"
-            if "enable" not in record:
-                # Precoro's option PUT treats a missing "enable" as "disable" rather than
-                # "leave unchanged" (confirmed: PUT without it flips an active option to
-                # enable=false) — default it only when the source didn't send one, so
-                # integrations that explicitly toggle enable aren't forced back to enabled.
-                record["enable"] = True
-            response = self.request_api(method, endpoint=endpoint, request_data=record)
-            id = response.json()["id"]
-            self.sync_option_legal_entities(id, response.json(), legal_entity_ids, account_setup_context)
-
-            if method == "POST":
-                self.remember_created_option(base_endpoint, record.get("code"), record.get("name"), id)
-
-            # update id mapping
-            if custom_field_id not in self.id_mapping:
-                self.id_mapping[custom_field_id] = {}
-            self.id_mapping[custom_field_id][externalId] = id
-
-            self.finalize_account_setup(account_setup_context, id, record)
-
-            if self.should_patch_external_id(account_setup_context):
-                self.patch_external_id(id, base_endpoint, externalId)
-
-            return id, True, state_updates
+from target_precoro.account_setup import AccountSetupMixin
+from target_precoro.constants import (
+    CUSTOM_FIELD_OPTION_STREAMS,
+    MS_MERGED_LIST_FIELDS,
+    MS_STATUS_QUEUED,
+    MS_STATUS_SKIPPED,
+)
+from target_precoro.utils import normalize_custom_field_id, pop_option_legal_entity_ids, resolve_default_values
+from target_precoro.client import MsClient
 
 
-class FallbackSink(PrecoroSink):
-    """Precoro target sink class."""
+class ImportSink(AccountSetupMixin, HotglueBatchSink):
+    # ms accepts at most 500 records per request
+    MAX_SIZE_DEFAULT = 500
+
+    endpoint = ""
+    unified_schema = None
 
     @property
-    def endpoint(self):
-        endpoint = f"/{self.stream_name}"
-        # if record is a custom field
-        if self.name == "documentcustomfields":
-            endpoint = f"{endpoint}/custom_field_id/options"
-        return endpoint
-
-    @property
-    def name(self):
+    def name(self) -> str:
         return self.stream_name
 
-    def _get_taxed_line_count(self, idn) -> int:
-        """Number of invoice lines that carry a tax - the source of the rounding drift
-        check_and_fix_payment_amount tolerates (see there). Falls back to 1 (the
-        single-line tolerance) if the idn is missing or the line detail can't be read."""
-        if not idn:
-            return 1
-        response = self.request_api("GET", endpoint=f"/invoices/{idn}")
-        items = response.json().get("items", {}).get("data", [])
-        taxed_lines = sum(1 for item in items if item.get("taxes", {}).get("data"))
-        return taxed_lines or 1
+    @property
+    def base_url(self) -> str:
+        return self.ms_client.base_url
 
-    def check_and_fix_payment_amount(self, record: dict):
-        """
-            HGI-8258: fix payment amount if it's within a rounding tolerance of the
-            remaining amount. Sources like Dynamics BC compute VAT once on the invoice
-            total, while Precoro rounds VAT per line, so multi-line invoices can land a
-            few cents apart even though both totals are correct for their own rounding
-            method. Each taxed line can round independently by at most 0.005, so the
-            tolerance is 0.005 x number of taxed lines, rounded up to the nearest cent
-            (floor 0.01), since amounts only ever compare at cent precision - tied to
-            the actual rounding mechanism
-            instead of a proxy like the invoice sum, which doesn't correlate with line
-            count (a single $50k line vs. 300 $3 lines can have the same sum but very
-            different max drift).
-        """
-        response = self.request_api("GET", endpoint=f"/invoices?id={record.get('invoice[id]')}")
-        invoices = response.json().get("data", [])
-        if len(invoices) == 0:
-            raise Exception(f"Invoice {record.get('invoice[id]')} not found")
+    @property
+    def account_setup_pending(self) -> dict[str, tuple[dict, dict]]:
+        if not hasattr(self, "_account_setup_pending"):
+            self._account_setup_pending = {}
+        return self._account_setup_pending
 
-        invoice = invoices[0]
-        remaining_amount = invoice.get("sum", 0) - float(invoice.get("sumPaid", 0))
-        diff = abs(round((remaining_amount - record.get("sumPaid")), 2))
+    @property
+    def ms_client(self) -> MsClient:
+        if not hasattr(self, "_ms_client"):
+            self._ms_client = MsClient(self.config, self.logger)
+        return self._ms_client
 
-        # Cheap path first: most payments match exactly or within a single line's
-        # rounding, so only pay for the extra line-detail request when they don't.
-        if diff <= 0.01:
-            record["sumPaid"] = round(remaining_amount, 2)
+    def is_option_stream(self) -> bool:
+        return self.name in CUSTOM_FIELD_OPTION_STREAMS
+
+    def only_update_existing(self):
+        entries = self.config.get("only_update_existing_records") or []
+
+        if self.is_option_stream():
+            flag = "is_icf" if self.name == "itemcustomfields" else "is_dcf"
+            ids = []
+
+            for entry in entries:
+                if not entry.get(flag):
+                    continue
+
+                custom_field_id = normalize_custom_field_id(entry.get("custom_field_id"))
+
+                if custom_field_id is None:
+                    self.logger.warning(
+                        f"only_update_existing_records: {entry.get('table')!r} has no custom_field_id, ignored"
+                    )
+                    continue
+
+                ids.append(int(custom_field_id))
+
+            return ids or None
+
+        return any(
+            (entry.get("table") or "").strip().lower() == self.name
+            and not entry.get("is_dcf")
+            and not entry.get("is_icf")
+            for entry in entries
+        ) or None
+
+    def process_batch_record(self, record: dict, index: int) -> dict:
+        record = dict(record)
+        record.update(resolve_default_values(self.config, self.name))
+
+        legal_entity_ids = None
+        if self.is_option_stream():
+            custom_field_id = normalize_custom_field_id(record.get("custom_field_id"))
+            if custom_field_id is None:
+                return self.failed_record(record, "No valid custom field id provided for the record")
+            record["custom_field_id"] = int(custom_field_id)
+            legal_entity_ids = pop_option_legal_entity_ids(record)
+
+        context = self.prepare_account_setup_context(record)
+        if context.get("external_id"):
+            record["externalId"] = context["external_id"]
+        if context.get("account_setup_enabled") and context.get("account_setup_ref_id"):
+            self.account_setup_pending[str(context["account_setup_ref_id"])] = (context, dict(record))
+
+        if self.is_option_stream():
+            try:
+                self.prepare_option_record(record, context, legal_entity_ids)
+            except Exception as error:
+                return self.failed_record(record, str(error))
+
+        return record
+
+    def prepare_option_record(self, record: dict, context: dict, legal_entity_ids: list[int] | None) -> None:
+        if not context.get("account_setup_enabled"):
+            if legal_entity_ids is not None:
+                record["legalEntityIds"] = legal_entity_ids
             return
 
-        taxed_lines = self._get_taxed_line_count(invoice.get("idn"))
-        tolerance = max(0.01, math.ceil(0.005 * taxed_lines * 100) / 100)
-        if diff <= tolerance:
-            record["sumPaid"] = round(remaining_amount, 2)
+        record["matchByCodeAndName"] = True
 
-    def upsert_record(self, record: dict, context: dict):
-        state_updates = dict()
-        method = "POST"
-        base_endpoint = self.endpoint
-        if record.get("error"):
-            raise Exception(record.get("error"))
-        if record:
-            account_setup_context = self.prepare_account_setup_context(record)
-            externalId = account_setup_context.get("external_id")
-            custom_field_id = None
-            legal_entity_ids = None
-            if self.name == "documentcustomfields":
-                legal_entity_ids = self.pop_option_legal_entity_ids(record)
-                custom_field_id = record.pop("custom_field_id", None)
-                if custom_field_id:
-                    custom_field_id = str(int(custom_field_id)) if isinstance(custom_field_id, float) else str(custom_field_id)
-                    base_endpoint = self.endpoint.replace(
-                        "custom_field_id", custom_field_id
-                    )
-                else:
-                    raise Exception("No custom field id provided for the record")
-                self.prepare_custom_field_account_setup_context(
-                    record,
-                    account_setup_context,
-                    base_endpoint,
-                    custom_field_id,
+        if not context.get("is_parent_category"):
+            all_legal_entity_ids = context.get("all_legal_entity_ids") or []
+            legal_entity_id = context.get("legal_entity_id")
+            depend_ids = [int(le) for le in all_legal_entity_ids] or ([int(legal_entity_id)] if legal_entity_id else [])
+            if depend_ids:
+                record["dependLegalEntityIds"] = depend_ids
+
+        parent_external_id = record.get("parentExternalId")
+        if parent_external_id and not record.get("parent[id]"):
+            parent_account_setup_id = self.lookup_account_setup_id_by_source_identity(
+                parent_external_id,
+                context.get("legal_entity_id"),
+                custom_field_id=record["custom_field_id"],
+            )
+            if not parent_account_setup_id:
+                raise Exception(
+                    f"Parent {parent_external_id} not found in AccountSetup for legalEntityId {context.get('legal_entity_id')}"
                 )
+            record["parentExternalId"] = parent_account_setup_id
 
-            replace_legal_entities = record.pop("replaceSupplierLegalEntities", None) is True
+    @staticmethod
+    def failed_record(record: dict, error: str) -> dict:
+        return {"externalId": record.get("externalId"), "_error": error}
 
-            # Skip new records when only_update_existing_records applies
-            id = record.pop("id", None)
-            if not id and self.is_only_update_existing_records(
-                is_icf=False,
-                is_dcf=(self.name == "documentcustomfields"),
-                custom_field_id=custom_field_id if self.name == "documentcustomfields" else None,
-            ):
-                state_updates["skipped"] = True
-                return None, True, state_updates
+    def record_key(self, record: dict):
+        if self.is_option_stream():
+            return (record.get("custom_field_id"), record.get("externalId"))
+        return record.get("externalId")
 
-            # Precoro's payments endpoint doesn't support PUT. Existing
-            # payments must not be updated, so mark them as existing and skip the request.
-            if id and self.name == "payments":
-                id = int(id)
-                self.logger.info(f"Skipping update for existing payment with id {id}")
-                state_updates["existing"] = True
-                return id, True, state_updates
+    def merge_same_entity(self, records: list[dict]) -> list[dict]:
+        # ms keeps only the last record of an entity in a batch
+        merged = {}
+        for record in records:
+            key = self.record_key(record)
+            if record.get("externalId") is None or key not in merged:
+                merged[key if record.get("externalId") is not None else id(record)] = record
+                continue
 
-            if self.name == "payments":
-                self.check_and_fix_payment_amount(record)
+            previous = merged[key]
+            for field in MS_MERGED_LIST_FIELDS:
+                values = []
+                for value in (previous.get(field), record.get(field)):
+                    for item in value if isinstance(value, list) else [value]:
+                        if item not in (None, "") and item not in values:
+                            values.append(item)
+                if values:
+                    record[field] = values
+            if previous.get("id") and not record.get("id"):
+                record["id"] = previous["id"]
+            merged[key] = record
 
-            endpoint = base_endpoint
-            if id:
-                id = int(id)
-                method = "PUT"
-                endpoint = f"{base_endpoint}/{id}"
-                if self.name == "suppliers":
-                    self.merge_supplier_existing_lists(record, id, replace_legal_entities)
-            elif self.name == "suppliers":
-                self.restrict_new_supplier_to_legal_entities(record)
-            if self.name == "documentcustomfields" and "enable" not in record:
-                # Precoro's option PUT treats a missing "enable" as "disable" rather
-                # than "leave unchanged" (confirmed: PUT without it flips an active
-                # option to enable=false) — default it only when the source didn't
-                # send one, so integrations that explicitly toggle enable
-                # aren't forced back to enabled.
-                record["enable"] = True
-            # only a non-empty one, so an update never wipes the current externalId
-            if externalId and self.should_send_external_id_in_payload(account_setup_context):
-                record["externalId"] = externalId
-            response = self.request_api(method, endpoint=endpoint, request_data=record)
-            # if invoice is fully paid return a dummy id so the job doesn't fail
-            if self.is_invoice_paid:
-                id = "000000"
-                return id, True, state_updates
+        return list(merged.values())
+
+    def make_batch_request(self, records: list[dict]):
+        failed = [record for record in records if "_error" in record]
+        records = [record for record in records if "_error" not in record]
+
+        if not records:
+            return {"records": [], "failed": failed, "result": {"records": []}}
+
+        payload = {
+            "jobId": os.environ.get("JOB_ID"),
+            "records": self.merge_same_entity(records),
+        }
+        only_update_existing = self.only_update_existing()
+        if only_update_existing:
+            payload["onlyUpdateExisting"] = only_update_existing
+
+        try:
+            response = self.ms_client.request("POST", f"/api/hotglue/v1/import/{self.name}", payload)
+        except Exception as error:
+            return {"records": records, "failed": failed, "error": f"precoro-ms-integrations is unavailable: {error}"}
+
+        if response.status_code != 202:
+            return {
+                "records": records,
+                "failed": failed,
+                "error": f"precoro-ms-integrations answered {response.status_code}: {response.text}",
+            }
+
+        return {"records": records, "failed": failed, "result": response.json()}
+
+    def handle_batch_response(self, response) -> dict:
+        records = response["records"]
+        state_updates = [
+            {"success": False, "externalId": record.get("externalId"), "error": record["_error"]}
+            for record in response.get("failed", [])
+        ]
+
+        if "error" in response:
+            self.logger.error(response["error"])
+            return {
+                "state_updates": state_updates + [
+                    {"success": False, "externalId": record.get("externalId"), "error": response["error"]}
+                    for record in records
+                ]
+            }
+
+        for result in response["result"].get("records", []):
+            state = {"externalId": result.get("externalId")}
+
+            if result.get("status") in (MS_STATUS_QUEUED, MS_STATUS_SKIPPED):
+                state["success"] = True
+                state["status"] = result["status"]
+                if result.get("precoroId"):
+                    state["id"] = result["precoroId"]
+                    try:
+                        self.finalize_pending_account_setup(result.get("externalId"), result["precoroId"])
+                    except Exception as error:
+                        self.logger.error(f"AccountSetup Patch failed: {error}")
+                        state["success"] = False
+                        state["error"] = f"AccountSetup Patch failed: {error}"
             else:
-                id = response.json()["id"]
-                idn = response.json().get("idn")
-            pk = idn if self.name in ["invoices", "purchaseorders", "payments"] else id
+                state["success"] = False
+                state["error"] = result.get("error") or "rejected by precoro-ms-integrations"
 
-            if self.name == "documentcustomfields":
-                self.sync_option_legal_entities(id, response.json(), legal_entity_ids, account_setup_context)
-                if method == "POST":
-                    self.remember_created_option(base_endpoint, record.get("code"), record.get("name"), id)
+            state_updates.append(state)
 
-            try:
-                self.finalize_account_setup(account_setup_context, pk, record)
-            except Exception as e:
-                self.logger.error(f"AccountSetup Patch failed: {e}")
-                raise
+        return {"state_updates": state_updates}
 
-            if self.should_patch_external_id(account_setup_context):
-                self.patch_external_id(pk, base_endpoint, externalId)
+    def finalize_pending_account_setup(self, external_id, precoro_id) -> bool:
+        pending = self.account_setup_pending.pop(str(external_id), None)
+        if pending is None:
+            return False
 
-            return id, True, state_updates
+        context, record = pending
+        self.finalize_account_setup(context, int(precoro_id), record)
+        return True

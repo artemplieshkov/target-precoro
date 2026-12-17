@@ -1,6 +1,6 @@
 # target-precoro Configuration
 
-Configuration reference for the Precoro Singer target. Use this to connect the target to the Precoro API and optionally set default field values per stream.
+Configuration reference for the Precoro Singer target. Every stream is sent to precoro-ms-integrations (`POST /api/hotglue/v1/import/<stream>`, batches of up to 500), which writes it to Precoro after the job. Streams: `suppliers`, `items`, `itemcustomfields`, `documentcustomfields`, `legalentities`, `locations`, `taxes`, `paymentterms`, `payments`; any other stream fails the job.
 
 ---
 
@@ -8,45 +8,48 @@ Configuration reference for the Precoro Singer target. Use this to connect the t
 
 ### Authentication
 
-#### `auth_token` (string, required)
-API authentication token for Precoro. Sent as `X-AUTH-TOKEN` in request headers.
-- **Example**: `"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"`
+Every tenant sets these three; the import is sent to precoro-ms-integrations with them.
 
-#### `email` (string, required)
-Email address used for API authentication. Sent in request headers.
-- **Example**: `"user@example.com"`
+#### `url` (string, required)
+Base URL of precoro-ms-integrations: `"https://gateway.precoro.com/integrations"` (prod) or `"https://gateway.precorino.com/integrations"` (dev).
 
-### API Configuration
+#### `companyId` (string or integer, required)
+Precoro company id.
 
-#### `base_url` (string, optional)
-Base URL for the Precoro API. If the value does not start with `https://`, it is prefixed automatically.
-- **Default**: `"https://api.precoro.com"`
-- **Example**: `"https://api.precoro.com"` or `"api.precoro.com"`
+#### `secret` (string, required)
+HotGlue signing secret of that precoro-ms-integrations environment (`HOTGLUE_SIGNING_SECRET`); every request is signed with it.
+
+#### `AccountSetup` (object, optional)
+Only for tenants using AccountSetup (e.g. Dynamics BC with several legal entities); its own `url`, `secret` and `companyId` are used for the AccountSetup calls only.
+- `enabled` (boolean): turns the AccountSetup mapping on.
+- `url`, `secret`, `companyId`: as above.
+- `integrationType` (string): the ERP, e.g. `"dynamics-bc"`.
 
 ### Default values
 
 #### `default_values` (array, optional)
-List of default field values applied to records per stream before sending to the API. Each item must include `stream`, `field`, `value`, and `type`. Only entries whose `stream` matches the current stream name (case-insensitive) are applied.
+List of default field values applied to records per stream before sending them. Each item must include `stream`, `field`, `value`, and `type`. Only entries whose `stream` matches the current stream name (case-insensitive) are applied.
 - **Default**: `[]`
 - **Item fields**:
-  - `stream` (string): Stream name (e.g. `"invoices"`, `"purchaseorders"`).
+  - `stream` (string): Stream name (e.g. `"suppliers"`, `"items"`).
   - `field` (string): Field name to set.
   - `value` (string): Value to set (converted according to `type`).
   - `type` (string): One of `"string"`, `"int"`, `"float"`, `"bool"` (or `"boolean"`).
-- **Example**: `[{"stream": "invoices", "field": "status", "value": "draft", "type": "string"}]`
+- **Example**: `[{"stream": "suppliers", "field": "enable", "value": "true", "type": "bool"}]`
 
 ### Only update existing records
 
 #### `only_update_existing_records` (array, optional)
-When set, records for the listed tables are only updated (PUT); new records are skipped (no POST). Useful to avoid creating duplicates when syncing only changes to existing entities.
+When set, records for the listed tables are only updated; new records are skipped. Useful to avoid creating duplicates when syncing only changes to existing entities.
 - **Default**: `[]`
 - **Item fields**:
-  - `table` (string): For regular streams, the stream name (e.g. `"invoices"`, `"items"`). For item/document custom fields, the **custom field name** as returned by the API (case-insensitive).
+  - `table` (string): For regular streams, the stream name (e.g. `"suppliers"`, `"items"`). For item/document custom fields, a label for the field (not used to find it).
+  - `custom_field_id` (integer): For item/document custom fields, the Precoro id of the field whose new options are skipped. An entry without it is ignored.
   - `is_dcf` (boolean): `true` for document custom fields; `false` otherwise.
   - `is_icf` (boolean): `true` for item custom fields; `false` otherwise.
 - **Example (regular stream)**: `{"table": "items", "is_icf": false, "is_dcf": false}`
-- **Example (item custom field)**: `{"table": "My Item Field", "is_icf": true, "is_dcf": false}`
-- **Example (document custom field)**: `{"table": "Doc Field Name", "is_icf": false, "is_dcf": true}`
+- **Example (item custom field)**: `{"table": "My Item Field", "custom_field_id": 17, "is_icf": true, "is_dcf": false}`
+- **Example (document custom field)**: `{"table": "Doc Field Name", "custom_field_id": 23, "is_icf": false, "is_dcf": true}`
 
 ---
 
@@ -56,8 +59,9 @@ Only the required options:
 
 ```json
 {
-  "auth_token": "ntn_xxxxxxxxxxxxxxxxxx",
-  "email": "user@example.com"
+  "url": "https://gateway.precoro.com/integrations",
+  "companyId": 12345,
+  "secret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 }
 ```
 
@@ -69,26 +73,27 @@ All options with sample values:
 
 ```json
 {
-  "auth_token": "ntn_xxxxxxxxxxxxxxxxxx",
-  "email": "user@example.com",
-  "base_url": "https://api.precoro.com",
+  "url": "https://gateway.precoro.com/integrations",
+  "companyId": 12345,
+  "secret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "AccountSetup": {
+    "enabled": true,
+    "url": "https://gateway.precoro.com/integrations",
+    "secret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "companyId": 12345,
+    "integrationType": "dynamics-bc"
+  },
   "default_values": [
     {
-      "stream": "invoices",
-      "field": "status",
-      "value": "draft",
-      "type": "string"
-    },
-    {
-      "stream": "purchaseorders",
-      "field": "quantity",
-      "value": "1",
-      "type": "int"
+      "stream": "suppliers",
+      "field": "enable",
+      "value": "true",
+      "type": "bool"
     }
   ],
   "only_update_existing_records": [
     {"table": "items", "is_icf": false, "is_dcf": false},
-    {"table": "My Item Field", "is_icf": true, "is_dcf": false}
+    {"table": "My Item Field", "custom_field_id": 17, "is_icf": true, "is_dcf": false}
   ]
 }
 ```
